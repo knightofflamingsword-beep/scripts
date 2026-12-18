@@ -1,0 +1,271 @@
+#!/usr/bin/env python3
+"""disksize — размеры папок по дискам (локально или по SSH). Бывшая клавиша s из diskmap."""
+import curses
+import locale
+import os
+import shlex
+import subprocess
+import sys
+
+os.environ.setdefault("ESCDELAY", "25")
+locale.setlocale(locale.LC_ALL, "")
+
+SSH_HOST = os.environ.get("DISKMAP_HOST", "raspberry")
+MOUNT_DIR = os.environ.get("DISKMAP_MOUNT", "/mnt")
+MOUNT = MOUNT_DIR.rstrip("/")
+EXCLUDE = {"lost+found", "_next"}
+SSH_OPTS = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]
+CMD_TIMEOUT = float(os.environ.get("DISKMAP_TIMEOUT", "0")) or None   # 0 = без таймаута
+NO_COLOR = bool(os.environ.get("NO_COLOR"))
+
+EXIT_MARK = "__diskmap_rc__"
+NOTES = []
+ATTR_SEL = 0
+
+KEY_DOWN = ("j", "KEY_DOWN")
+KEY_UP = ("k", "KEY_UP")
+KEY_OPEN = ("l", "\n", "\r", "KEY_ENTER", "KEY_RIGHT")
+
+# ---------- выполнение команд ----------
+
+def run(cmd, timeout=CMD_TIMEOUT):
+    """Stdout команды. RuntimeError — сбой транспорта; rc != 0 — предупреждение в NOTES."""
+    if SSH_HOST:
+        inner = cmd + "\n" + f"printf '{EXIT_MARK}%s\\n' \"$?\" >&2"
+        argv = ["ssh", *SSH_OPTS, SSH_HOST, "sh -c " + shlex.quote(inner)]
+    else:
+        argv = ["sh", "-c", cmd]
+    try:
+        p = subprocess.run(argv, capture_output=True, stdin=subprocess.DEVNULL, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"команда не завершилась за {timeout:.0f} с")
+    except OSError as e:
+        raise RuntimeError(f"не удалось запустить {argv[0]}: {e}")
+
+    out = p.stdout.decode(errors="surrogateescape")
+    err = p.stderr.decode(errors="surrogateescape")
+    if SSH_HOST:
+        head, mark, tail = err.rpartition(EXIT_MARK)
+        if not mark:
+            raise RuntimeError(err.strip() or f"ssh вернул {p.returncode}, хост не ответил")
+        err = head
+        try:
+            rc = int(tail.strip())
+        except ValueError:
+            rc = p.returncode
+    else:
+        rc = p.returncode
+    if rc:
+        first = err.strip().splitlines()
+        NOTES.append(first[0] if first else f"команда завершилась с кодом {rc}")
+    return out
+
+
+def take_notes():
+    if not NOTES:
+        return ""
+    uniq = list(dict.fromkeys(NOTES))
+    NOTES.clear()
+    text = "; ".join(uniq[:3])
+    if len(uniq) > 3:
+        text += f"; …ещё {len(uniq) - 3}"
+    return "⚠ " + text
+
+
+def pattern(name=None):
+    base = shlex.quote(MOUNT) + "/*/"
+    return base + shlex.quote(name) if name else base
+
+
+def disk_of(path):
+    return path[len(MOUNT) + 1:].split("/")[0]
+
+
+def get_items():
+    out = run(f"find {pattern()} -mindepth 1 -maxdepth 1 -printf '%f\\0'")
+    return sorted({n for n in out.split("\0") if n and n not in EXCLUDE})
+
+# ---------- размеры ----------
+
+def human(n):
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if n < 1024 or unit == "TiB":
+            return f"{n:.0f}{unit}" if unit == "B" else f"{n:.1f}{unit}"
+        n /= 1024
+
+
+def size_lines(name):
+    cmd = f"printf '%s\\0' {pattern(name)} | xargs -0 -r -P 8 -n 1 du -sb --"
+    rows = []
+    for line in run(cmd).splitlines():
+        size, _, path = line.partition("\t")
+        if size.isdigit() and path:
+            rows.append((int(size), path))
+    note = take_notes()
+    if not rows:
+        return [f"== {name} ==", "Ничего не найдено"] + ([note] if note else [])
+
+    rows.sort(key=lambda r: r[1])
+    total = sum(size for size, _ in rows)
+    width = 30
+    lines = [f"== {name} ==  (видимый размер, du -sb)", ""]
+    for size, path in rows:
+        share = size / total if total else 0
+        bar = "█" * round(share * width)
+        lines.append(f"{disk_of(path):<16} {human(size):>9}  {bar:<{width}} {share:4.0%}")
+    lines.append(f"{'total':<16} {human(total):>9}")
+    if note:
+        lines += ["", note]
+    return lines
+
+# ---------- вывод на экран ----------
+
+def clean(s):
+    s = s.encode("utf-8", "replace").decode("utf-8")
+    return "".join(c if c.isprintable() else "·" for c in s)
+
+
+def add_line(win, y, text, attr=0):
+    h, w = win.getmaxyx()
+    if not 0 <= y < h or w < 2:
+        return
+    try:
+        win.addstr(y, 0, clean(text)[: w - 1], attr)
+    except (curses.error, UnicodeEncodeError):
+        pass
+
+
+def init_colors(stdscr):
+    global ATTR_SEL
+    if NO_COLOR or not curses.has_colors():
+        return
+    try:
+        curses.start_color()
+        curses.use_default_colors()
+        curses.init_pair(1, curses.COLOR_CYAN, -1)
+        stdscr.bkgd(" ", curses.color_pair(0))
+    except curses.error:
+        return
+    ATTR_SEL = curses.color_pair(1)
+
+
+def show_message(stdscr, text):
+    stdscr.erase()
+    add_line(stdscr, 0, text)
+    stdscr.refresh()
+
+
+def show_error(stdscr, err):
+    stdscr.timeout(-1)
+    lines = str(err).splitlines()
+    show_message(stdscr, f"Ошибка: {lines[0] if lines else 'неизвестная'}  (любая клавиша)")
+    stdscr.getkey()
+
+
+def menu(stdscr, items, cur=0):
+    stdscr.timeout(-1)
+    if not items:
+        return None, 0
+    cur, top = max(0, min(cur, len(items) - 1)), 0
+    while True:
+        h, _ = stdscr.getmaxyx()
+        view = max(h - 1, 1)
+        if cur < top:
+            top = cur
+        if cur >= top + view:
+            top = cur - view + 1
+        stdscr.erase()
+        for y, name in enumerate(items[top:top + view]):
+            sel = top + y == cur
+            add_line(stdscr, y, f"{'> ' if sel else '  '}{name}", ATTR_SEL if sel else 0)
+        add_line(stdscr, h - 1, f"j/k выбор  l размеры  q выход   [{cur + 1}/{len(items)}]")
+        stdscr.refresh()
+
+        key = stdscr.getkey()
+        if key in KEY_DOWN:
+            cur = min(cur + 1, len(items) - 1)
+        elif key in KEY_UP:
+            cur = max(cur - 1, 0)
+        elif key == "KEY_NPAGE":
+            cur = min(cur + view, len(items) - 1)
+        elif key == "KEY_PPAGE":
+            cur = max(cur - view, 0)
+        elif key == "g":
+            cur = 0
+        elif key == "G":
+            cur = len(items) - 1
+        elif key in KEY_OPEN:
+            return items[cur], cur
+        elif key == "q":
+            return None, cur
+
+
+def sizes_screen(stdscr, lines):
+    """'refresh' — пересчитать, 'back' — меню, None — выход."""
+    stdscr.timeout(-1)
+    h, _ = stdscr.getmaxyx()
+    stdscr.erase()
+    for y, line in enumerate(lines[: h - 1]):
+        add_line(stdscr, y, line)
+    add_line(stdscr, h - 1, "r пересчитать  h/Esc меню  q выход")
+    stdscr.refresh()
+    while True:
+        key = stdscr.getkey()
+        if key in ("h", "KEY_LEFT", "\x1b"):
+            return "back"
+        if key == "r":
+            return "refresh"
+        if key == "q":
+            return None
+
+
+def sizes_flow(stdscr, name, cache):
+    while True:
+        if name not in cache:
+            show_message(stdscr, "Считаю размеры...")
+            try:
+                cache[name] = size_lines(name)
+            except RuntimeError as e:
+                show_error(stdscr, e)
+                return "back"
+        res = sizes_screen(stdscr, cache[name])
+        if res == "refresh":
+            cache.pop(name, None)
+            continue
+        return res
+
+
+def app(stdscr, items):
+    try:
+        curses.curs_set(0)
+    except curses.error:
+        pass
+    stdscr.keypad(True)
+    init_colors(stdscr)
+    cur, cache = 0, {}
+    while True:
+        name, cur = menu(stdscr, items, cur)
+        if not name:
+            return
+        if sizes_flow(stdscr, name, cache) is None:
+            return
+
+
+def main():
+    where = SSH_HOST or "локально"
+    try:
+        items = get_items()
+    except RuntimeError as e:
+        print(f"Не удалось выполнить команду ({where}): {e}", file=sys.stderr)
+        sys.exit(1)
+    if not items:
+        print("Ничего не найдено")
+        return
+    try:
+        curses.wrapper(app, items)
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()
