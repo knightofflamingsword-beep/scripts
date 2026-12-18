@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+
+# ===== Настройки =====
+HOST="raspberry"
+SRC_PATTERN="/mnt/*/video/music"
+DST="/storage/self/primary/Music"
+# =====================
+
+dst="${DST%/}"
+
+for cmd in ffmpeg adb ssh sed; do
+    command -v "$cmd" >/dev/null 2>&1 || { echo "Ошибка: $cmd не найден"; exit 1; }
+done
+
+shell_quote() {
+    printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+}
+
+adb get-state >/dev/null 2>&1 || { echo "Ошибка: устройство ADB не подключено"; exit 1; }
+
+ctl="$(mktemp -u /tmp/tomp3adb-ssh.XXXXXX)"
+ssh_opts=(-o ControlMaster=auto -o ControlPath="$ctl" -o ControlPersist=10m)
+ssh -n "${ssh_opts[@]}" "$HOST" true || { echo "Ошибка: не удалось подключиться к $HOST"; exit 1; }
+
+tmp_in="$(mktemp)"
+tmp_out="$(mktemp --suffix=.mp3)"
+trap 'rm -f "$tmp_in" "$tmp_out"; ssh -O exit "${ssh_opts[@]}" "$HOST" 2>/dev/null' EXIT
+
+mapfile -d '' roots < <(ssh -n "${ssh_opts[@]}" "$HOST" \
+    "for d in $SRC_PATTERN; do [ -d \"\$d\" ] && printf '%s\\0' \"\$d\"; done")
+
+[ ${#roots[@]} -gt 0 ] || { echo "Ничего не найдено по маске: $SRC_PATTERN"; exit 1; }
+
+for root in "${roots[@]}"; do
+    root="${root%/}"
+    echo "=== $HOST:$root"
+
+    while IFS= read -r -d '' f; do
+        rel="${f#"$root"/}"
+        out="$dst/${rel%.*}.mp3"
+        remote_dir="${out%/*}"
+
+        echo "→ $rel"
+
+        if adb shell "[ -f $(shell_quote "$out") ]" </dev/null; then
+            echo "  Уже есть, пропуск"
+            continue
+        fi
+
+        if ! ssh -n "${ssh_opts[@]}" "$HOST" "cat $(shell_quote "$f")" >"$tmp_in"; then
+            echo "  Ошибка скачивания"
+            continue
+        fi
+
+        if ! ffmpeg -nostdin -y -loglevel error -i "$tmp_in" \
+            -map 0:a:0 -vn -c:a libmp3lame -q:a 2 -f mp3 "$tmp_out"; then
+            echo "  Ошибка конвертации"
+            continue
+        fi
+
+        adb shell "mkdir -p $(shell_quote "$remote_dir")" </dev/null || {
+            echo "  Ошибка создания каталога: $remote_dir"
+            continue
+        }
+
+        adb push "$tmp_out" "$out" </dev/null >/dev/null || {
+            echo "  Ошибка передачи"
+            continue
+        }
+
+        echo "  Готово"
+    done < <(ssh -n "${ssh_opts[@]}" "$HOST" \
+        "find $(shell_quote "$root") -type f \\( -iname '*.mp4' -o -iname '*.webm' -o -iname '*.mkv' \\) -print0")
+done
