@@ -1,0 +1,10 @@
+#!/bin/bash
+
+path="$HOME/.screenshots"
+
+mkdir -p "$path"
+
+file="$path/$(date +%Y-%m-%d_%H-%M-%S).png"
+
+import "$file" &&
+    xclip -selection clipboard -t image/png -i "$file"
