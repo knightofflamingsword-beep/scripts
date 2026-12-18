@@ -1,0 +1,78 @@
+#!/usr/bin/env python3
+import ast
+import io
+import os
+import re
+import sys
+import tokenize
+
+SKIP_DIRS = {"__pycache__", ".git", ".pytest_cache", "node_modules", ".venv", "dist", "build"}
+SKIP_FILES = {".gitignore", "package-lock.json", "poetry.lock", "uv.lock", "yarn.lock"}
+EXTS = {".py", ".js", ".ts", ".tsx", ".jsx", ".json", ".yaml", ".yml", ".toml", ".md", ".sh", ".sql"}
+MAX_BYTES = 200_000  # пропускаем огромные файлы
+
+
+def strip_python(src: str) -> str:
+    # убираем docstring'и
+    try:
+        tree = ast.parse(src)
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Module)):
+                body = node.body
+                if (body and isinstance(body[0], ast.Expr)
+                        and isinstance(body[0].value, ast.Constant)
+                        and isinstance(body[0].value.value, str)):
+                    body[0] = ast.Pass()
+        src = ast.unparse(tree)  # заодно нормализует форматирование и убирает комментарии
+    except SyntaxError:
+        # если не парсится, хотя бы вырежем комментарии токенайзером
+        try:
+            out = []
+            for tok in tokenize.generate_tokens(io.StringIO(src).readline):
+                if tok.type != tokenize.COMMENT:
+                    out.append(tok)
+            src = tokenize.untokenize(out)
+        except tokenize.TokenError:
+            pass
+    return src
+
+
+def shrink(text: str, ext: str) -> str:
+    if ext == ".py":
+        text = strip_python(text)
+    lines = []
+    for line in text.splitlines():
+        line = line.rstrip()
+        if not line.strip():
+            continue
+        # 4 пробела отступа -> 1 пробел
+        indent = len(line) - len(line.lstrip(" "))
+        line = " " * (indent // 4) + line.lstrip(" ")
+        lines.append(line)
+    return "\n".join(lines)
+
+
+def main(root: str) -> None:
+    out = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
+        for name in sorted(filenames):
+            ext = os.path.splitext(name)[1].lower()
+            if name in SKIP_FILES or ext not in EXTS or name.endswith(".min.js"):
+                continue
+            path = os.path.join(dirpath, name)
+            try:
+                if os.path.getsize(path) > MAX_BYTES:
+                    continue
+                with open(path, "r", encoding="utf-8") as f:
+                    content = shrink(f.read(), ext)
+            except (UnicodeDecodeError, OSError):
+                continue
+            if content:
+                out.append(f"<{os.path.relpath(path, root)}>\n{content}")
+
+    sys.stdout.write("\n".join(out) + "\n")
+
+
+if __name__ == "__main__":
+    main(sys.argv[1] if len(sys.argv) > 1 else ".")
