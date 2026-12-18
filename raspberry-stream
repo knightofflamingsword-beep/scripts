@@ -1,0 +1,22 @@
+#!/bin/bash
+shuffle=0
+if [ "$1" = "-s" ]; then
+  shuffle=1
+  shift
+fi
+
+list=$(ssh raspberry 'find /mnt/*/video -type f')
+
+for word in "$@"; do
+  list=$(grep -iF -- "$word" <<< "$list")
+done
+
+[ -z "$list" ] && { echo "Ничего не найдено 🙈"; exit 1; }
+
+if [ "$shuffle" = 1 ]; then
+  list=$(shuf <<< "$list")
+else
+  list=$(sort <<< "$list")
+fi
+
+sed 's|^|sftp://raspberry|' <<< "$list" | mpv --load-unsafe-playlists --playlist=-
