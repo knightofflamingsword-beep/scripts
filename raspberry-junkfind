@@ -1,0 +1,684 @@
+#!/usr/bin/env python3
+"""dupfind — поиск дубликатов на дисках (локально или по SSH).
+
+Сразу сканирует диски и показывает группы одинаковых файлов. Клавиша d открывает
+ручной выбор и подтверждение удаления. Последняя копия группы защищена; перед rm
+сверяются размер и SHA-256 удаляемого файла и целостность сохраняемых копий.
+Проверка и удаление не атомарны: между сверкой и rm файл теоретически может измениться.
+Требуется GNU find и coreutils (sha256sum с поддержкой -z).
+Переменные окружения:
+  DISKMAP_HOST     ssh-хост ("" = локально), по умолчанию raspberry
+  DISKMAP_MOUNT    где лежат диски, по умолчанию /mnt
+  DISKMAP_TIMEOUT  таймаут команды в секундах (0 = без таймаута)
+  JUNK_MIN_DUP     мин. размер файла для поиска дубликатов, байт (по умолчанию 1 МиБ)
+"""
+import curses
+import locale
+import os
+import shlex
+import queue
+import subprocess
+import threading
+import time
+from collections import Counter, defaultdict, deque
+
+os.environ.setdefault("ESCDELAY", "25")
+locale.setlocale(locale.LC_ALL, "")
+
+
+def env_int(name, default):
+    try:
+        return int(os.environ.get(name, default))
+    except ValueError:
+        return default
+
+
+def env_float(name, default):
+    try:
+        return float(os.environ.get(name, default))
+    except ValueError:
+        return default
+
+
+SSH_HOST = os.environ.get("DISKMAP_HOST", "raspberry")
+MOUNT = os.environ.get("DISKMAP_MOUNT", "/mnt").rstrip("/")
+EXCLUDE = ["lost+found", "_next"]
+SSH_OPTS = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]
+CMD_TIMEOUT = env_float("DISKMAP_TIMEOUT", 0.0) or None
+NO_COLOR = bool(os.environ.get("NO_COLOR"))
+
+MIN_DUP = max(env_int("JUNK_MIN_DUP", 1024 * 1024), 1)
+
+HEAD_BYTES = 65536        # сколько байт хешировать на первом проходе
+JOBS = 4                  # параллельных хеширований (на Raspberry больше не надо)
+
+EXIT_MARK = "__junkfind_rc__"
+NOTES = []
+ATTR_HEAD = curses.A_BOLD
+
+PRUNE = r"\( " + " -o ".join(f"-name {shlex.quote(n)}" for n in EXCLUDE) + r" \) -prune -o"
+BASE = f"find {shlex.quote(MOUNT)}/*/ -mindepth 1 {PRUNE}"
+
+KEY_DOWN = ("j", "KEY_DOWN")
+KEY_UP = ("k", "KEY_UP")
+
+# ---------- выполнение команд ----------
+
+class Cancelled(Exception):
+    """Пользователь прервал сканирование."""
+
+
+def build_argv(cmd):
+    if SSH_HOST:
+        inner = cmd + "\n" + f"printf '{EXIT_MARK}%s\\n' \"$?\" >&2"
+        return ["ssh", *SSH_OPTS, SSH_HOST, "sh -c " + shlex.quote(inner)]
+    return ["sh", "-c", cmd]
+
+
+def finish(err, returncode):
+    """Проверка кода возврата; при сбое — запись в NOTES. Для ssh код берётся из метки в stderr."""
+    if SSH_HOST:
+        head, mark, tail = err.rpartition(EXIT_MARK)
+        if not mark:
+            raise RuntimeError(err.strip() or f"ssh вернул {returncode}, хост не ответил")
+        err = head
+        try:
+            rc = int(tail.strip())
+        except ValueError:
+            rc = returncode
+    else:
+        rc = returncode
+    if rc:
+        first = err.strip().splitlines()
+        NOTES.append(first[0] if first else f"команда завершилась с кодом {rc}")
+
+
+def run(cmd, timeout=CMD_TIMEOUT, data=None):
+    """Stdout команды; data — байты на stdin. RuntimeError — сбой транспорта; rc != 0 — предупреждение в NOTES."""
+    argv = build_argv(cmd)
+    kw = {"stdin": subprocess.DEVNULL} if data is None else {"input": data}
+    try:
+        p = subprocess.run(argv, capture_output=True, timeout=timeout, **kw)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"команда не завершилась за {timeout:.0f} с")
+    except OSError as e:
+        raise RuntimeError(f"не удалось запустить {argv[0]}: {e}")
+    finish(p.stderr.decode(errors="surrogateescape"), p.returncode)
+    return p.stdout.decode(errors="surrogateescape")
+
+
+def run_stream(cmd, data, on_rec, tick, timeout=CMD_TIMEOUT):
+    """Как run, но записи stdout (разделитель \\0) отдаются в on_rec, пока команда ещё работает.
+    data — байты на stdin. tick() зовётся регулярно; вернул True — команда убивается, Cancelled."""
+    argv = build_argv(cmd)
+    try:
+        p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE)
+    except OSError as e:
+        raise RuntimeError(f"не удалось запустить {argv[0]}: {e}")
+    recs, err = queue.Queue(), []
+
+    def feed():
+        try:
+            p.stdin.write(data)
+            p.stdin.close()
+        except OSError:
+            pass
+
+    def read_out():
+        buf = b""
+        while True:
+            chunk = p.stdout.read1(65536)
+            if not chunk:
+                break
+            buf += chunk
+            parts = buf.split(b"\\0")
+            buf = parts.pop()          # хвост без завершающего \\0 (возможно, неполная запись)
+            for rec in parts:
+                recs.put(rec)
+        if buf:                        # хвост без \\0 — возможно, неполная запись; вызывающий код отфильтрует его проверкой по известным путям
+            recs.put(buf)
+        recs.put(None)
+
+    def read_err():
+        err.append(p.stderr.read())
+
+    threads = [threading.Thread(target=f, daemon=True) for f in (feed, read_out, read_err)]
+    for t in threads:
+        t.start()
+    t0 = time.monotonic()
+    try:
+        while True:
+            try:
+                rec = recs.get(timeout=0.1)
+            except queue.Empty:
+                rec = b""
+            if rec is None:
+                break
+            if rec:
+                on_rec(rec.decode(errors="surrogateescape"))
+            if timeout and time.monotonic() - t0 > timeout:
+                raise RuntimeError(f"команда не завершилась за {timeout:.0f} с")
+            if tick():
+                raise Cancelled()
+        p.wait()
+        for t in threads:
+            t.join(timeout=5)
+    finally:
+        if p.poll() is None:
+            p.kill()
+            p.wait()
+    finish(b"".join(err).decode(errors="surrogateescape"), p.returncode)
+
+
+def take_notes():
+    if not NOTES:
+        return ""
+    counts = Counter(NOTES)
+    NOTES.clear()
+    items = list(counts.items())
+    text = "; ".join(m + (f" ×{n}" if n > 1 else "") for m, n in items[:3])
+    if len(items) > 3:
+        text += f"; …ещё {len(items) - 3}"
+    return "⚠ " + text
+
+
+def records(out, n):
+    """Записи find, разделённые \\0, поля — через \\t."""
+    for rec in out.split("\\0"):
+        parts = rec.split("\\t", n - 1)
+        if len(parts) == n:
+            yield parts
+
+
+def human(n):
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if n < 1024 or unit == "TiB":
+            return f"{n:.0f}{unit}" if unit == "B" else f"{n:.1f}{unit}"
+        n /= 1024
+
+
+def with_notes(lines):
+    note = take_notes()
+    return lines + ([("", False), (note, False)] if note else [])
+
+# ---------- поиск дубликатов ----------
+
+def disk_of(path):
+    prefix = MOUNT + "/"
+    rel = path[len(prefix):] if path.startswith(prefix) else path
+    return rel.lstrip("/").split("/", 1)[0] or "/"
+
+
+class Progress:
+    """Состояние хеширования: общий счётчик, счётчики по дискам, последние файлы."""
+
+    def __init__(self, title, items, as_bytes):
+        self.title, self.items, self.as_bytes = title, items, as_bytes
+        self.total = sum(items.values())
+        self.done = 0
+        self.disk_total, self.disk_done = defaultdict(int), defaultdict(int)
+        for p, w in items.items():
+            self.disk_total[disk_of(p)] += w
+        self.recent = deque(maxlen=6)
+        self.t0 = time.monotonic()
+
+    def advance(self, path):
+        w = self.items.get(path)
+        if w is None:
+            return
+        self.done += w
+        self.disk_done[disk_of(path)] += w
+        self.recent.append(path)
+
+
+def hash_files(paths, cmd, ui, title, weights=None):
+    """{путь: хеш}. Пути уходят на stdin через \\0, вывод хешей тоже через \\0 —
+    имена с переводом строки и обратным слешем не теряются.
+    Пути сортируются — на HDD чтение по порядку папок заметно быстрее.
+    weights — вес файла для прогресса (размер); без него считаются штуки."""
+    paths = sorted(paths)
+    data = b"".join(p.encode("utf-8", "surrogateescape") + b"\\0" for p in paths)
+    prog = Progress(title, {p: (weights or {}).get(p, 1) for p in paths}, bool(weights))
+    res = {}
+
+    def on_rec(rec):
+        h, sep, path = rec.partition("  ")
+        if sep and path:
+            res[path] = h
+            prog.advance(path)
+
+    run_stream(cmd, data, on_rec, lambda: ui.progress(prog))
+    return res
+
+
+PARTIAL_CMD = (r"xargs -0 -r -n 1 -P %d sh -c "
+               r"""'printf "%%s  %%s\\0" "$(head -c %d -- "$1" | md5sum | cut -d" " -f1)" "$1"' _"""
+               % (JOBS, HEAD_BYTES))
+FULL_CMD = f"xargs -0 -r -n 8 -P {JOBS} sha256sum -z --"
+
+
+def dups_report(groups):
+    """Строки отчёта по группам [(размер, sha256, [пути])]."""
+    title = f"== Дубликаты (файлы от {human(MIN_DUP)}) =="
+    if not groups:
+        return [(title, True), ("Дубликатов нет 🎉", False)]
+    total = sum(s * (len(ps) - 1) for s, _, ps in groups)
+    lines = [(title, True),
+             (f"Групп: {len(groups)}, можно освободить: {human(total)}", True), ("", False)]
+    for s, _, ps in groups:
+        lines.append((f"{human(s)} × {len(ps)}   лишнее {human(s * (len(ps) - 1))}", True))
+        lines += [("   " + p, False) for p in ps]
+        lines.append(("", False))
+    return lines
+
+
+def scan_dups(ui):
+    """Возвращает (строки отчёта, группы [(размер, sha256, [пути])])."""
+    ui.say("Дубликаты: собираю список файлов…")
+    cmd = f"{BASE} -type f -size +{MIN_DUP - 1}c -printf '%s\\t%D:%i\\t%p\\0'"
+    by_size = defaultdict(dict)                      # размер -> {inode: путь}; хардлинки не дубли
+    for size, inode, path in records(run(cmd), 3):
+        if size.isdigit():
+            by_size[int(size)].setdefault(inode, path)
+    sizes = {p: s for s, d in by_size.items() if len(d) > 1 for p in d.values()}
+    title = [(f"== Дубликаты (файлы от {human(MIN_DUP)}) ==", True)]
+    if not sizes:
+        return with_notes(title + [("Одинаковых по размеру файлов не нашлось", False)]), []
+
+    part = hash_files(list(sizes), PARTIAL_CMD, ui,
+                      f"Дубликаты: быстрый хеш (первые {human(HEAD_BYTES)} у {len(sizes)} файлов)")
+    groups = defaultdict(list)
+    for p, h in part.items():
+        if p in sizes:
+            groups[(sizes[p], h)].append(p)
+    paths = [p for ps in groups.values() if len(ps) > 1 for p in ps]
+
+    final = defaultdict(list)
+    if paths:
+        full = hash_files(paths, FULL_CMD, ui, f"Дубликаты: полный хеш ({len(paths)} файлов)",
+                          weights={p: max(sizes[p], 1) for p in paths})
+        if not full:
+            NOTES.append("полный хеш не удался — проверьте coreutils (нужен sha256sum -z)")
+        for p, h in full.items():
+            if p in sizes:
+                final[(sizes[p], h)].append(p)
+    result = sorted(((s * (len(ps) - 1), s, h, ps) for (s, h), ps in final.items() if len(ps) > 1),
+                    reverse=True)
+    groups = [(s, h, sorted(ps)) for _, s, h, ps in result]
+    return with_notes(dups_report(groups)), groups
+
+# ---------- удаление ----------
+
+# Сверка файла: обычный файл (не симлинк), размер и SHA-256 совпадают с найденными при скане.
+# Хеш читается через stdin (sha256sum < "$file"), поэтому экранирование имени не мешает.
+_CHECK = ('[ -f "$3" ] && [ ! -L "$3" ] && [ "$(stat -c %s -- "$3" 2>/dev/null)" = "$1" ] '
+          '&& [ "$(sha256sum < "$3" 2>/dev/null | cut -d" " -f1)" = "$2" ]')
+
+VERIFY_CMD = ("xargs -0 -r -n 3 sh -c "
+              "'if " + _CHECK + "; then printf \"%s\\0\" \"$3\"; fi' _")
+
+DEL_CMD = ("xargs -0 -r -n 3 sh -c "
+           "'rc=0; if " + _CHECK + "; then "
+           "rm -- \"$3\" && printf \"%s\\0\" \"$3\" || rc=1; "
+           "else printf \"dupfind: пропущен (исчез или изменился): %s\\n\" \"$3\" >&2; rc=1; fi; "
+           "exit $rc' _")
+
+
+def _pack(items):
+    """items — [(размер, sha256, путь)] -> байты «размер\\0хеш\\0путь\\0…» для stdin."""
+    return b"".join(str(s).encode() + b"\\0" + h.encode() + b"\\0"
+                    + p.encode("utf-8", "surrogateescape") + b"\\0" for s, h, p in items)
+
+
+def verify_paths(items):
+    """Возвращает множество путей, которые на месте и не изменились (размер + SHA-256)."""
+    out = run(VERIFY_CMD, data=_pack(items))
+    return {rec for rec in out.split("\\0") if rec}
+
+
+def delete_paths(items):
+    """rm через общий транспорт (локально или по SSH), только после сверки размера и SHA-256.
+    Возвращает множество успешно удалённых путей."""
+    out = run(DEL_CMD, data=_pack(items))
+    return {rec for rec in out.split("\\0") if rec}
+
+
+def choose_copies(stdscr, groups):
+    """Экран выбора: [x] — оставить, [ ] — удалить. Хотя бы одна копия группы должна остаться.
+    Возвращает список путей на удаление или None (отмена)."""
+    if not groups:
+        return None
+
+    def best(ps):
+        return min(ps, key=lambda p: (len(p), p))
+
+    keep, rows, group_of, size_of = {}, [], {}, {}
+    for s, _, ps in groups:
+        rows.append((f"{human(s)} × {len(ps)}", True, None))
+        b = best(ps)
+        for p in ps:
+            keep[p] = (p == b)
+            group_of[p] = ps
+            size_of[p] = s
+            rows.append((p, False, p))
+        rows.append(("", False, None))
+    sel = [i for i, r in enumerate(rows) if r[2]]
+    cur, top, status = 0, 0, ""
+    stdscr.timeout(-1)
+    while True:
+        h, _ = stdscr.getmaxyx()
+        view = max(h - 3, 1)
+        crow = sel[cur]
+        top = max(0, min(top, max(len(rows) - view, 0)))
+        if crow < top:
+            top = crow
+        elif crow >= top + view:
+            top = crow - view + 1
+        stdscr.erase()
+        add_line(stdscr, 0, "Дубликаты: что оставить ([x]) и что удалить ([ ])", ATTR_HEAD)
+        for i, (text, head, p) in enumerate(rows[top:top + view]):
+            if p is None:
+                add_line(stdscr, i + 1, text, ATTR_HEAD if head else 0)
+            else:
+                attr = curses.A_REVERSE if top + i == crow else 0
+                add_line(stdscr, i + 1, f"{'[x]' if keep[p] else '[ ]'} {text}", attr)
+        victims = [p for _, _, ps in groups for p in ps if not keep[p]]
+        add_line(stdscr, h - 2, status)
+        add_line(stdscr, h - 1,
+                 f"j/k выбор  space метка  a авто  "
+                 f"d удалить ({len(victims)} шт, {human(sum(size_of[p] for p in victims))})  h назад")
+        stdscr.refresh()
+        status = ""
+        key = stdscr.getkey()
+        if key in KEY_DOWN:
+            cur = min(cur + 1, len(sel) - 1)
+        elif key in KEY_UP:
+            cur = max(cur - 1, 0)
+        elif key == "KEY_NPAGE":
+            cur = min(cur + view, len(sel) - 1)
+        elif key == "KEY_PPAGE":
+            cur = max(cur - view, 0)
+        elif key == "g":
+            cur = 0
+        elif key == "G":
+            cur = len(sel) - 1
+        elif key == " ":
+            p = rows[crow][2]
+            if keep[p] and sum(keep[q] for q in group_of[p]) == 1:
+                status = "Это последняя копия группы — её удалить нельзя"
+            else:
+                keep[p] = not keep[p]
+        elif key == "a":
+            for s, _, ps in groups:
+                b = best(ps)
+                for p in ps:
+                    keep[p] = (p == b)
+        elif key == "d":
+            if victims:
+                return victims
+            status = "Нечего удалять: всё отмечено «оставить»"
+        elif key in ("h", "q", "KEY_LEFT", "\x1b"):
+            return None
+
+
+def confirm_delete(stdscr, victims, total):
+    h, _ = stdscr.getmaxyx()
+    stdscr.erase()
+    add_line(stdscr, 0, f"Удалить {len(victims)} файлов? Освободится ~{human(total)}", ATTR_HEAD)
+    add_line(stdscr, 1, "Безвозвратно (rm), без корзины. Перед удалением сверяются хеш и сохраняемые копии.")
+    room = max(h - 5, 0)
+    for i, p in enumerate(victims[:room]):
+        add_line(stdscr, 3 + i, "  " + p)
+    if len(victims) > room:
+        add_line(stdscr, 3 + room, f"  …ещё {len(victims) - room}")
+    add_line(stdscr, h - 1, "y — удалить, любая другая клавиша — отмена")
+    stdscr.refresh()
+    return stdscr.getkey() in ("y", "Y")
+
+
+def delete_flow(stdscr, groups):
+    """Выбор → подтверждение → удаление. Возвращает (новые_группы, статус) или None.
+    Проверка сохраняемых копий и rm — две команды; между ними есть теоретическое окно (не атомарно)."""
+    victims = choose_copies(stdscr, groups)
+    if not victims:
+        return None
+    victim_set = set(victims)
+    size_of = {p: s for s, _, ps in groups for p in ps}
+    total = sum(size_of[p] for p in victims)
+    if not confirm_delete(stdscr, victims, total):
+        return None
+    show_message(stdscr, f"Удаляю {len(victims)} файлов…")
+    ok = set()
+    try:
+        for s, h, ps in groups:
+            keepers = [p for p in ps if p not in victim_set]
+            vs = [p for p in ps if p in victim_set]
+            if not vs or not keepers:
+                continue
+            # Все сохраняемые копии должны быть на месте и не измениться — иначе группу не трогаем.
+            if len(verify_paths([(s, h, p) for p in keepers])) != len(keepers):
+                NOTES.append("группа пропущена: сохраняемая копия исчезла или изменилась")
+                continue
+            ok |= delete_paths([(s, h, p) for p in vs])
+    except RuntimeError as e:
+        NOTES.append(f"сбой при удалении: {e}")
+    new_groups = []
+    for s, h, ps in groups:
+        left = [p for p in ps if p not in ok]
+        if len(left) > 1 and any(p in victim_set for p in left):
+            # часть копий не удалилась — оставшиеся могли измениться, сверяем заново
+            try:
+                good = verify_paths([(s, h, p) for p in left])
+                left = [p for p in left if p in good]
+            except RuntimeError as e:
+                NOTES.append(f"не удалось перепроверить группу: {e}")
+        if len(left) > 1:
+            new_groups.append((s, h, left))
+    status = f"Удалено: {len(ok)} из {len(victims)}, освобождено {human(sum(size_of[p] for p in ok))}"
+    if len(ok) < len(victims):
+        status += f"; пропущено/не удалось: {len(victims) - len(ok)}"
+    return new_groups, status
+
+# ---------- экран ----------
+
+def clean(s):
+    s = s.encode("utf-8", "replace").decode("utf-8")
+    return "".join(c if c.isprintable() else "·" for c in s)
+
+
+def add_line(win, y, text, attr=0):
+    h, w = win.getmaxyx()
+    if not 0 <= y < h or w < 2:
+        return
+    try:
+        win.addstr(y, 0, clean(text)[: w - 1], attr)
+    except (curses.error, UnicodeEncodeError):
+        pass
+
+
+def init_colors(stdscr):
+    global ATTR_HEAD
+    if NO_COLOR or not curses.has_colors():
+        return
+    try:
+        curses.start_color()
+        curses.use_default_colors()
+        curses.init_pair(1, curses.COLOR_CYAN, -1)
+        stdscr.bkgd(" ", curses.color_pair(0))
+    except curses.error:
+        return
+    ATTR_HEAD = curses.color_pair(1) | curses.A_BOLD
+
+
+def show_message(stdscr, text):
+    stdscr.erase()
+    add_line(stdscr, 0, text)
+    stdscr.refresh()
+
+
+def show_error(stdscr, err):
+    stdscr.timeout(-1)
+    lines = str(err).splitlines()
+    show_message(stdscr, f"Ошибка: {lines[0] if lines else 'неизвестная'}  (любая клавиша)")
+    stdscr.getkey()
+
+
+def bar(done, total, width):
+    frac = min(done / total, 1) if total else 0
+    n = round(frac * width)
+    return "█" * n + "░" * (width - n) + f" {frac:4.0%}"
+
+
+def fmt_time(sec):
+    if sec < 60:
+        return f"{sec:.0f}с"
+    if sec < 3600:
+        return f"{sec // 60:.0f}м {sec % 60:02.0f}с"
+    return f"{sec // 3600:.0f}ч {sec % 3600 // 60:02.0f}м"
+
+
+def draw_progress(stdscr, prog, now):
+    h, w = stdscr.getmaxyx()
+    elapsed = max(now - prog.t0, 1e-6)
+    rate = prog.done / elapsed
+    if prog.as_bytes:
+        fmt, rate_s = human, human(rate) + "/с"
+    else:
+        fmt, rate_s = (lambda n: f"{n:,}".replace(",", " ")), f"{rate:.0f} файл/с"
+    stats = f"{fmt(prog.done)} / {fmt(prog.total)}   {rate_s}   прошло {fmt_time(elapsed)}"
+    if prog.done:
+        stats += f"   осталось ~{fmt_time((prog.total - prog.done) / rate)}"
+
+    stdscr.erase()
+    add_line(stdscr, 0, prog.title, ATTR_HEAD)
+    add_line(stdscr, 2, bar(prog.done, prog.total, max(min(w - 10, 60), 10)))
+    add_line(stdscr, 3, stats)
+
+    disks = sorted(prog.disk_total)
+    room = max(h - 15, 2)
+    bw = max(min(w - 45, 30), 8)
+    y = 5
+    for d in disks[:room]:
+        done, total = prog.disk_done[d], prog.disk_total[d]
+        add_line(stdscr, y, f"{d:<16.16} {bar(done, total, bw)}  {fmt(done)}/{fmt(total)}")
+        y += 1
+    if len(disks) > room:
+        add_line(stdscr, y, f"…ещё дисков: {len(disks) - room}")
+        y += 1
+    add_line(stdscr, y + 1, "Последние:", ATTR_HEAD)
+    for i, p in enumerate(prog.recent):
+        add_line(stdscr, y + 2 + i, "  " + p)
+    add_line(stdscr, h - 1, "q/Esc — отмена")
+    stdscr.refresh()
+
+
+class Ui:
+    def __init__(self, stdscr):
+        self.stdscr = stdscr
+        self.last_draw = 0.0
+
+    def say(self, text):
+        show_message(self.stdscr, text)
+
+    def progress(self, prog):
+        """Рисует прогресс (не чаще 10 раз в секунду). True — пользователь нажал q/Esc."""
+        now = time.monotonic()
+        if now - self.last_draw >= 0.1:
+            self.last_draw = now
+            draw_progress(self.stdscr, prog, now)
+        self.stdscr.timeout(0)
+        key = self.stdscr.getch()
+        self.stdscr.timeout(-1)
+        return key in (ord("q"), 27)
+
+
+def export_report(lines):
+    path = os.path.abspath("dupfind_report.txt")
+    with open(path, "w", encoding="utf-8", errors="replace") as f:
+        f.write("\n".join(t for t, _ in lines) + "\n")
+    return path
+
+
+def report_screen(stdscr, lines, has_groups, status=""):
+    """'refresh' — пересканировать, 'delete' — удаление, None — выход."""
+    stdscr.timeout(-1)
+    top = 0
+    while True:
+        h, _ = stdscr.getmaxyx()
+        view = max(h - 1, 1)
+        top = max(0, min(top, max(len(lines) - view, 0)))
+        stdscr.erase()
+        for y, (text, head) in enumerate(lines[top:top + view]):
+            add_line(stdscr, y, text, ATTR_HEAD if head else 0)
+        delete_label = "d удалить выбранное  " if has_groups else ""
+        keys = "j/k прокрутка  " + delete_label + "x в файл  r заново  q выход"
+        add_line(stdscr, h - 1, status or f"{keys}  [{min(top + view, len(lines))}/{len(lines)}]")
+        stdscr.refresh()
+        status = ""
+        key = stdscr.getkey()
+        if key in KEY_DOWN:
+            top += 1
+        elif key in KEY_UP:
+            top -= 1
+        elif key == "KEY_NPAGE":
+            top += view
+        elif key == "KEY_PPAGE":
+            top -= view
+        elif key == "g":
+            top = 0
+        elif key == "G":
+            top = len(lines)
+        elif key == "x":
+            try:
+                status = f"Сохранено: {export_report(lines)}"
+            except OSError as e:
+                status = f"Не удалось сохранить: {e}"
+        elif key == "d" and has_groups:
+            return "delete"
+        elif key == "r":
+            return "refresh"
+        elif key in ("q", "h", "KEY_LEFT", "\x1b"):
+            return None
+
+
+def app(stdscr):
+    try:
+        curses.curs_set(0)
+    except curses.error:
+        pass
+    stdscr.keypad(True)
+    init_colors(stdscr)
+    result, status = None, ""
+    while True:
+        if result is None:
+            try:
+                result = scan_dups(Ui(stdscr))
+            except Cancelled:
+                return
+            except RuntimeError as e:
+                show_error(stdscr, e)
+                return
+        lines, groups = result
+        action = report_screen(stdscr, lines, bool(groups), status)
+        status = ""
+        if action == "refresh":
+            result = None
+        elif action == "delete":
+            outcome = delete_flow(stdscr, groups)
+            if outcome is not None:
+                groups, status = outcome
+                result = (with_notes(dups_report(groups)), groups)
+        else:
+            return
+
+
+def main():
+    try:
+        curses.wrapper(app)
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()
